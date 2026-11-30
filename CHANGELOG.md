@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- hotfpc now finds the `ppudump` of a compiler that fpc runs through a wrapper script, such
+  as one from a version manager, in another directory. It looks next to the compiler
+  binary that `fpc -PB` names, with the options that choose it (`-V`, `-P`, `-Xp`), and
+  then next to fpc. It looked only next to fpc, so with such a wrapper it printed `no
+  ppudump next to the compiler (--ppudump): the check of interface layouts is off` and
+  swapped edits that change a type without changing its size. When the ppudump next to the
+  compiler binary can't read its units, hotfpc tries the one next to fpc.
+
 ## 1.2.1
 
 - A variable of a unit's interface that only code outside the unit uses, such as the
