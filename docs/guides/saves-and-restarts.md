@@ -11,11 +11,11 @@ which way and what happens to the program's state. The exact lines are in
 flowchart TD
     save[You save a file] --> compile[fpc compiles the changed units]
     compile -->|errors| error["error: ... (nothing changed)"]
-    compile --> same{Code changed?}
-    same -->|no| notswapped["not swapped"]
-    same -->|yes| check{Does the running state still fit?}
-    check -->|yes| swap["vN swapped: the new code runs, the state stays"]
+    compile --> check{Does the running state still fit?}
     check -->|no| needed["restart needed: names the declaration"]
+    check -->|yes| same{Code changed?}
+    same -->|no| notswapped["not swapped"]
+    same -->|yes| swap["vN swapped: the new code runs, the state stays"]
     needed -->|"with --no-restart"| old[The program keeps its old code]
     needed --> link[fpc links the program again]
     link -->|link fails| linkerror["error: ... the program keeps running"]
@@ -64,7 +64,8 @@ main block.
 An edit needs a restart when the program's state depends on what it changes:
 
 - a variable's size, and in a unit also its type when the size stays the same (`Integer`
-  to `Single`);
+  to `Single`), also when an earlier save removed the variable and a later one brings it
+  back: the program kept it as it was;
 - a record's or class's layout: a field added or removed, and in a unit also a field moved
   or retyped;
 - a class's virtual methods (its virtual method table), or its parent class;
