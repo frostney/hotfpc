@@ -98,7 +98,7 @@ start, so a line the program prints is never taken for one of hotfpc's:
 - hotfpc's check of interface layouts on: without ppudump, or with one that can't read the
   compiler's units, cases such as `records` and `hidden` give other outcomes than in CI, so
   a run that says `the check of interface layouts is off` fails (name ppudump with
-  `--ppudump` in `HOT_DRIVER_OPTS`);
+  `--ppudump` in `HOT_DRIVER_OPTS`), except in `padunit`, which turns the check off itself;
 - no swap that prints the same note twice, and for some cases notes every swap must print
   (`NOTES`);
 - the ticks, each a line of the program's own: every number from 1 to the last is there,

@@ -182,6 +182,9 @@ HANDOFFS = {"nestedframe": ("base 42 v1", "last 42 v1", "base 42 v2")}
 # hotfpc's lines that say the check of interface layouts is off
 LAYOUTS_OFF = re.compile(r"\[hot\] (no ppudump next to the compiler \(--ppudump\)|.* cannot read this compiler's units \(.*\)): "
                          r"the check of interface layouts is off(; --ppudump names one that can)?$")
+# cases that turn the check of layouts off themselves (padunit names a ppudump that isn't
+# there), so its line is expected there
+LAYOUTS_OFF_CASES = {"padunit"}
 # case: a variable that a save removed and a later one brought back keeps its value. Two
 # patterns of what a tick prints: the first numbers the second prints are the last numbers
 # the first printed, each one more, as the new code counts on from the value
@@ -307,7 +310,7 @@ for name in names:
     ok = ok and not unsaid
     # the check of layouts decides several cases (records, hidden), so a run without it tests
     # less than CI does: hotfpc found no ppudump, or one that can't read the compiler's units
-    layouts_off = any(LAYOUTS_OFF.match(line) for line in lines)
+    layouts_off = name not in LAYOUTS_OFF_CASES and any(LAYOUTS_OFF.match(line) for line in lines)
     ok = ok and not layouts_off
     drift = []
     for tick, text in records if name in COUNTERS else []:
