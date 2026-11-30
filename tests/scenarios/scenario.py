@@ -1026,6 +1026,61 @@ case("progvar", {
      [(".hot/asm/main.s", None, None), ("main.pas", "  Calls: Integer = 0;", "  Calls: Int64 = 0;")]),
 ])
 
+# ---------------------------------------------------------------------------- a variable removed and added again
+# progvar's program. A save removes Calls and the next brings it back as an Int64: the agent
+# keeps a variable at its first address, also when a save removed it, so the variable that
+# comes back larger needs a restart, though the version of main before it has no Calls. Back
+# as an Integer, it is swapped and counts on from the value it had
+case("readdvar", {
+    "main.pas": PROGVAR_MAIN,
+    "u.pas": PROGVAR_U}, [
+    ("Calls and its uses are removed",
+     [("main.pas", "  Calls: Integer = 0;\n", ""), ("main.pas", "  Inc(Calls);\n", ""),
+      ("main.pas", "Format(' main one %d', [Calls])", "' main two'")]),
+    ("Calls comes back as Calls: Int64 = 0, with its uses",
+     [("main.pas", "  Count: Integer = 0;\n", "  Count: Integer = 0;\n  Calls: Int64 = 0;\n"),
+      ("main.pas", "begin\n  Result := Tick(n)", "begin\n  Inc(Calls);\n  Result := Tick(n)"),
+      ("main.pas", "' main two'", "Format(' main three %d', [Calls])")]),
+    ("Calls: Int64 = 0 becomes Calls: Integer = 0, its first type", [("main.pas", "  Calls: Int64 = 0;", "  Calls: Integer = 0;")]),
+])
+
+# ---------------------------------------------------------------------------- a unit's variables removed and added again
+# like readdvar, in a unit: a save removes a variable of its interface and one of its
+# implementation section, and the next brings both back as a Single, of the same size. The
+# check of layouts keeps the type each had, so they need a restart; back as an Integer, they
+# are swapped
+case("readdtype", {
+    "main.pas": MAIN,
+    "u.pas": r'''unit u;
+{$mode objfpc}{$H+}
+interface
+var
+  Hits: Integer;
+function Tick(n: Integer): string;
+implementation
+uses SysUtils;
+var
+  Calls: Integer;
+function Tick(n: Integer): string;
+begin
+  Inc(Calls);
+  Inc(Hits);
+  Result := Format('one calls %d hits %d', [Calls, Hits]);
+end;
+end.
+'''}, [
+    ("Hits, Calls and their uses are removed",
+     [("u.pas", "var\n  Hits: Integer;\n", ""), ("u.pas", "var\n  Calls: Integer;\n", ""),
+      ("u.pas", "  Inc(Calls);\n  Inc(Hits);\n", ""), ("u.pas", "Format('one calls %d hits %d', [Calls, Hits])", "'two'")]),
+    ("Hits and Calls come back as Single, with their uses",
+     [("u.pas", "interface\n", "interface\nvar\n  Hits: Single;\n"), ("u.pas", "uses SysUtils;\n", "uses SysUtils;\nvar\n  Calls: Single;\n"),
+      ("u.pas", "begin\n  Result", "begin\n  Calls := Calls + 1;\n  Hits := Hits + 1;\n  Result"),
+      ("u.pas", "'two'", "Format('three calls %g hits %g', [Calls, Hits])")]),
+    ("Hits and Calls become Integer, their first type",
+     [("u.pas", "Hits: Single;", "Hits: Integer;"), ("u.pas", "Calls: Single;", "Calls: Integer;"),
+      ("u.pas", "Format('three calls %g hits %g', [Calls, Hits])", "Format('four calls %d hits %d', [Calls, Hits])")]),
+])
+
 # ---------------------------------------------------------------------------- a save during the start
 # progvar's program; the first save lands while the driver builds the program to start it, after
 # fpc has read main.pas. The program must start from what was saved, and on Windows its sizes
@@ -1197,6 +1252,262 @@ end.
 '''}, [
     ("another text", [("u.pas", "'one calls", "'two calls")]),
     ("Calls: Integer = 0 in Tick becomes Calls: Int64 = 0", [("u.pas", "Calls: Integer = 0;", "Calls: Int64 = 0;")]),
+])
+
+# ---------------------------------------------------------------------------- a variable that grows inside its alignment padding
+# Small (a Word) and Flag (a Byte) are each followed by an Int64, which starts at the next
+# multiple of 8, so a Mach-O object (macOS), which states no symbol sizes, has 8 bytes from each
+# to the next symbol before and after they grow. Each grows, and needs a restart; a new Byte
+# after Flag, which leaves every variable its size, is swapped. Then a save removes Small and
+# the next brings it back larger: the agent keeps it at its first address, with its first size
+PADVAR_MAIN = r"""program main;
+{$mode objfpc}{$H+}
+uses SysUtils, u;
+var
+  Count: Integer = 0;
+  Small: Word = 1;
+  Big: Int64 = 2;
+  Flag: Byte;
+  Wide: Int64;
+function Line(n: Integer): string;
+begin
+  Inc(Small);
+  Inc(Flag);
+  Inc(Wide);
+  Result := Tick(n) + Format(' main one %d %d %d %d', [Small, Big, Flag, Wide]);
+end;
+begin
+  while (Count < StrToInt(ParamStr(1))) and not FileExists(ParamStr(2)) do
+  begin
+    Inc(Count);
+    WriteLn('tick ', Count, ': ', Line(Count));
+    Flush(Output);
+    Sleep(300);
+  end;
+end.
+"""
+
+case("padvar", {
+    "main.pas": PADVAR_MAIN,
+    "u.pas": PROGVAR_U}, [
+    ("Small: Word = 1 in the program becomes Small: LongInt = 1", [("main.pas", "  Small: Word = 1;", "  Small: LongInt = 1;")]),
+    ("Small is a Word again, and Flag: Byte becomes Flag: Word",
+     [("main.pas", "  Small: LongInt = 1;", "  Small: Word = 1;"), ("main.pas", "  Flag: Byte;", "  Flag: Word;")]),
+    ("Flag is a Byte again, a new Flag2: Byte after it, and another text",
+     [("main.pas", "  Flag: Word;", "  Flag: Byte;\n  Flag2: Byte;"), ("main.pas", "' main one", "' main two")]),
+    ("Small and its uses are removed",
+     [("main.pas", "  Small: Word = 1;\n", ""), ("main.pas", "  Inc(Small);\n", ""),
+      ("main.pas", "' main two %d %d %d %d', [Small, Big,", "' main three %d %d %d', [Big,")]),
+    ("Small comes back as Small: LongInt = 1, with its uses",
+     [("main.pas", "  Count: Integer = 0;\n", "  Count: Integer = 0;\n  Small: LongInt = 1;\n"),
+      ("main.pas", "begin\n  Inc(Flag);", "begin\n  Inc(Small);\n  Inc(Flag);"),
+      ("main.pas", "' main three %d %d %d', [Big,", "' main four %d %d %d %d', [Small, Big,")]),
+])
+
+# padvar's first three saves in a unit, without the check of layouts (no ppudump), which
+# would find the change of type first. Then Shared, of the unit's interface, which only the
+# program's code uses, grows within its padding: the unit's code doesn't change, and on macOS
+# neither does its object file, only its assembler
+PADUNIT_MAIN = r"""program main;
+{$mode objfpc}{$H+}
+uses SysUtils, u;
+var
+  Count: Integer = 0;
+function Line(n: Integer): string;
+begin
+  Inc(Shared);
+  Result := Tick(n) + Format(' shared %d', [Shared]);
+end;
+begin
+  while (Count < StrToInt(ParamStr(1))) and not FileExists(ParamStr(2)) do
+  begin
+    Inc(Count);
+    WriteLn('tick ', Count, ': ', Line(Count));
+    Flush(Output);
+    Sleep(300);
+  end;
+end.
+"""
+
+PADUNIT_U = r"""unit u;
+{$mode objfpc}{$H+}
+interface
+var
+  Shared: Word = 1;
+  SharedNext: Int64 = 2;
+function Tick(n: Integer): string;
+implementation
+uses SysUtils;
+var
+  Small: Word = 1;
+  Big: Int64 = 2;
+  Flag: Byte;
+  Wide: Int64;
+function Tick(n: Integer): string;
+begin
+  Inc(Small);
+  Inc(Flag);
+  Inc(Wide);
+  Result := Format('one %d %d %d %d', [Small, Big, Flag, Wide]);
+end;
+end.
+"""
+
+case("padunit", {
+    "main.pas": PADUNIT_MAIN,
+    "u.pas": PADUNIT_U}, [
+    ("Small: Word = 1 in the unit becomes Small: LongInt = 1", [("u.pas", "  Small: Word = 1;", "  Small: LongInt = 1;")]),
+    ("Small is a Word again, and Flag: Byte becomes Flag: Word",
+     [("u.pas", "  Small: LongInt = 1;", "  Small: Word = 1;"), ("u.pas", "  Flag: Byte;", "  Flag: Word;")]),
+    ("Flag is a Byte again, a new Flag2: Byte after it, and another text",
+     [("u.pas", "  Flag: Word;", "  Flag: Byte;\n  Flag2: Byte;"), ("u.pas", "'one %d", "'two %d")]),
+    ("Shared: Word = 1 in the unit's interface, which only the program uses, becomes Shared: LongInt = 1",
+     [("u.pas", "  Shared: Word = 1;", "  Shared: LongInt = 1;")]),
+], opts=("--ppudump", "no-such-ppudump"))
+
+# ---------------------------------------------------------------------------- a unit's variable only the program uses changes type
+# Shared, in the interface of u, changes its type but not its size, and only the program's code
+# uses it: u's object file comes out the same, and only its unit file shows the change, to
+# the check of layouts
+# the program prints Shared through an Extended, so that both types call the same FloatToStr:
+# fpc's Windows linker leaves out the Single one the running program never called
+SHAREDTYPE_MAIN = PADUNIT_MAIN.replace("function Line(n: Integer): string;\nbegin",
+    "function Line(n: Integer): string;\nvar\n  Value: Extended;\nbegin").replace(
+    "Inc(Shared);", "Shared := Shared + 1;\n  Value := Shared;").replace(
+    "Format(' shared %d', [Shared])", "' shared ' + FloatToStr(Value)")
+
+case("sharedtype", {
+    "main.pas": SHAREDTYPE_MAIN,
+    "u.pas": r"""unit u;
+{$mode objfpc}{$H+}
+interface
+var
+  Shared: Integer;
+function Tick(n: Integer): string;
+implementation
+uses SysUtils;
+function Tick(n: Integer): string;
+begin
+  Result := Format('one %d', [n]);
+end;
+end.
+"""}, [
+    ("Shared: Integer becomes Shared: Single", [("u.pas", "  Shared: Integer;", "  Shared: Single;")]),
+])
+
+# ---------------------------------------------------------------------------- unit files nothing accepted, then a unit the program drops
+# v reads Shared of u. A save changes Shared's type with an error in the program, so fpc
+# writes u's unit file and fails. The next save fixes the error, and v no longer uses u: fpc
+# no longer compiles u, its unit file from the failed compile is gone, and the save swaps.
+# Then v uses u again: fpc compiles u again, and the check of layouts refuses, as in
+# sharedtype. And once v no longer uses u, that refused unit file is gone too
+DROPUNIT_MAIN = r"""program main;
+{$mode objfpc}{$H+}
+uses SysUtils, v;
+var
+  Count: Integer = 0;
+begin
+  while (Count < StrToInt(ParamStr(1))) and not FileExists(ParamStr(2)) do
+  begin
+    Inc(Count);
+    WriteLn('tick ', Count, ': ', Line(Count));
+    Flush(Output);
+    Sleep(300);
+  end;
+end.
+"""
+
+case("dropunit", {
+    "main.pas": DROPUNIT_MAIN,
+    "u.pas": r"""unit u;
+{$mode objfpc}{$H+}
+interface
+var
+  Shared: Integer;
+implementation
+end.
+""",
+    "v.pas": r"""unit v;
+{$mode objfpc}{$H+}
+interface
+function Line(n: Integer): string;
+implementation
+uses SysUtils, u;
+function Line(n: Integer): string;
+var
+  Value: Extended;
+begin
+  Shared := Shared + 1;
+  Value := Shared;
+  Result := 'one ' + FloatToStr(Value);
+end;
+end.
+"""}, [
+    ("Shared: Integer in u, which v reads, becomes Shared: Single, with an error in the program",
+     [("u.pas", "  Shared: Integer;", "  Shared: Single;"), ("main.pas", "    Inc(Count);\n", "    Inc(Count);\n    NoSuchRoutine;\n")]),
+    ("the error is gone, and v no longer uses u, with another text",
+     [("main.pas", "    NoSuchRoutine;\n", ""), ("v.pas", "uses SysUtils, u;", "uses SysUtils;"),
+      ("v.pas", "  Shared := Shared + 1;\n  Value := Shared;\n", "  Value := n;\n"), ("v.pas", "'one '", "'two '")]),
+    ("v reads Shared of u again, now a Single, with another text",
+     [("v.pas", "uses SysUtils;", "uses SysUtils, u;"), ("v.pas", "  Value := n;\n", "  Shared := Shared + 1;\n  Value := Shared;\n"),
+      ("v.pas", "'two '", "'three '")]),
+    ("v no longer uses u, with another text",
+     [("v.pas", "uses SysUtils, u;", "uses SysUtils;"), ("v.pas", "  Shared := Shared + 1;\n  Value := Shared;\n", "  Value := n;\n"),
+      ("v.pas", "'three '", "'four '")]),
+])
+
+# ---------------------------------------------------------------------------- a unit checked once after a save that changes no code
+# A comment in u, which has a variable with an initial value: fpc compiles u again, and its
+# object file comes out the same, so the save changes no code, and u's new unit file becomes
+# the running program's. The next save changes only v, which has none, while fpc can't write
+# the program's assembler: u isn't checked again, so on Windows that save needs no compile to
+# assembler, and is swapped
+RECHECK_MAIN = r"""program main;
+{$mode objfpc}{$H+}
+uses SysUtils, u, v;
+var
+  Count: Integer = 0;
+begin
+  while (Count < StrToInt(ParamStr(1))) and not FileExists(ParamStr(2)) do
+  begin
+    Inc(Count);
+    WriteLn('tick ', Count, ': ', Tick(Count), ' ', Note(Count));
+    Flush(Output);
+    Sleep(300);
+  end;
+end.
+"""
+
+case("recheck", {
+    "main.pas": RECHECK_MAIN,
+    "u.pas": r"""unit u;
+{$mode objfpc}{$H+}
+interface
+function Tick(n: Integer): string;
+implementation
+uses SysUtils;
+var
+  Speed: Integer = 5;
+function Tick(n: Integer): string;
+begin
+  Result := Format('one %d', [Speed]);
+end;
+end.
+""",
+    "v.pas": r"""unit v;
+{$mode objfpc}{$H+}
+interface
+function Note(n: Integer): string;
+implementation
+function Note(n: Integer): string;
+begin
+  Result := 'v one';
+end;
+end.
+"""}, [
+    ("a comment in u, which has a variable with an initial value", [("u.pas", "implementation\n", "implementation\n{ a comment }\n")]),
+    ("another text in v, which has none, while fpc cannot write the program's assembler",
+     [(".hot/asm/main.s", None, BLOCKED), ("v.pas", "'v one'", "'v two'")]),
 ])
 
 # ---------------------------------------------------------------------------- restarts

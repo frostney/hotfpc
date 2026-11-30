@@ -82,7 +82,16 @@ symbols and `-FU`/`-o` to build into `.hot/`.
    meanwhile waits with it, and doesn't move that look later. The driver keeps each such
    file by its whole path, as the file system names it. It then deletes the compiler's
    record of the changed units so they're recompiled. A changed include file causes every
-   unit to be recompiled; units whose object file comes out the same are left alone.
+   unit to be recompiled; units whose object file comes out the same are left alone. On
+   macOS, a unit whose assembler changed apart from its comments is not, even when its
+   object file is the same ([Per system](#per-system)). A unit fpc compiled again, which its
+   new `.ppu` shows, gets the checks of steps 3 and 4 even when it is left alone: a variable
+   of its interface that only other units use can change its type, or grow within its
+   padding, without changing the unit's object file. When the checks pass, its `.ppu`
+   becomes the running program's. One that nothing accepted, because the checks refused the
+   save, or its compile failed or was given up, the driver removes before the next compile,
+   so that fpc compiles the unit again, and the checks see it again, only while the program
+   still uses it.
 2. fpc compiles without linking (`-Cn`). fpc reads the files one after the other, so a
    source that changes during the compile, such as the second file of a save written a
    moment after the first, or the next save, may be read before or after its change. When
@@ -107,16 +116,18 @@ symbols and `-FU`/`-o` to build into `.hot/`.
    the files to settle, so that a save it saw isn't one of them. When either happens to the
    build or link the program starts from, its sizes are unknown, and until it starts over
    again every save that needs them needs a restart.
-3. ppudump reads each changed unit: the interface from its JSON output, and the
+3. ppudump reads each unit fpc compiled again: the interface from its JSON output, and the
    implementation section from its text output, which the JSON leaves out. A field that
    moved, or a field or variable that changed its type without changing a size, is
    invisible in the object file, so this check catches it. The check compares each record
    and class and the type of each variable with the running unit's, by name, because the
-   compiler numbers types again on every compile. The program file has no `.ppu`, so its
+   compiler numbers types again on every compile. A declaration that a swap removed keeps its
+   layout there, because the program keeps a variable a save removed, and the types it
+   names, as they were. The program file has no `.ppu`, so its
    declarations get only the checks of sizes.
-4. For a Windows program whose changed units have a variable with an initial value or a
-   typed constant, fpc compiles the program again, to assembler (`-s -Aas`), into
-   `.hot/asm/`, which keeps units of its own. The program and each changed unit compile
+4. For a Windows program whose units fpc compiled again have a variable with an initial
+   value or a typed constant, fpc compiles the program again, to assembler (`-s -Aas`), into
+   `.hot/asm/`, which keeps units of its own. The program and each of those units compile
    there again, and their assembler from before is removed first, so one that fpc doesn't
    write has no size rather than an earlier one. The driver counts each one's bytes there and
    compares them with the running program's: a COFF object doesn't show one that grows (see
@@ -137,7 +148,15 @@ symbols and `-FU`/`-o` to build into `.hot/`.
    next to the program. Like a linker, it works out which parts the program can reach.
    Type information that nothing uses is never read, because it may refer to things the
    program doesn't have. Then the agent binds every name:
-   - A variable the program already has keeps its address and its value.
+   - A variable the program already has keeps its address and its value. So does one that
+     a save removed, a thread variable too: the agent keeps the size of each datum the
+     version it replaces had and the new one doesn't, and a save that brings it back at
+     another size needs a restart. A datum's size is the one stated for it where both
+     versions state one: an ELF symbol does, and on macOS fpc's assembler does (see [Per
+     system](#per-system)). Then a variable added or removed next to it, which changes the
+     padding after it, changes nothing. Otherwise the size is the distance to the next
+     symbol or the section's end, padding included. On macOS, a variable that keeps its
+     storage needs a restart when the assembler doesn't give its size.
    - A function keeps its first address, which gets a jump to the new code (a nested
      routine is the exception, below). That keeps `@Proc`, method pointers and virtual
      method tables valid. The jump must end before the next symbol or the end of the
@@ -202,7 +221,19 @@ after its agent connected, and the first program in every case, end hotfpc.
 
 ## Per system
 
-- **macOS.** The agent stops the other threads with `thread_suspend`. A thread that runs
+- **macOS.** A Mach-O symbol has no size, and the distance to the next symbol counts the
+  padding before it: a `Word` before an `Int64` spans 8 bytes, and so does the `LongInt` it
+  becomes. fpc assembles every object for macOS with the system's assembler, from assembler
+  it writes first. hotfpc passes `-a`, so fpc keeps that file beside each object
+  (`.hot/units/<unit>.s`), and hands it to the agent with the object. The agent counts each
+  datum's bytes there: the data its label lists, up to the next label, alignment or section,
+  or the size that `.lcomm` or `.zerofill` names. A variable that keeps the program's
+  storage needs a restart when it can't count the size there, for the new version or the one
+  it replaces. That costs no compile: fpc writes the file for every object anyway. A
+  variable that grows within its padding can leave its unit's object file as it was, when
+  no code of the unit uses it, so the driver counts a unit whose assembler changed as
+  changed too, and loads it for the agent to compare.
+- **macOS, threads.** The agent stops the other threads with `thread_suspend`. A thread that runs
   until it's suspended can start another after the agent listed them, so the agent lists
   the threads again until a list has none it hasn't suspended. A thread that ended after
   the list was taken is left out. When a thread can't be suspended for another reason, or

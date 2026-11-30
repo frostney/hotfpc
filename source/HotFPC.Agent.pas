@@ -737,7 +737,8 @@ type
     Name: AnsiString;
     Section: LongInt;
     Value, Size: QWord;   // value: offset in its section
-    DeclaredSize: QWord;  // the size the object file states (ELF), or 0
+    DeclaredSize: QWord;  // the size the object file (ELF) or its assembler (Mach-O) states, or 0
+    SizeKnown: Boolean;   // DeclaredSize is the datum's exact size, also when 0
     External, Defined, BoundToExisting, Resolved: Boolean;
     Kind: Byte;
     IsTLS: Boolean;         // resolved to a thread variable: ResolvedAddress is its offset in the TLS segment
@@ -754,6 +755,7 @@ type
     ByName: TMap;
     Previous: PObjectFile;
     Order: array of LongInt;   // defined symbols sorted by (section, value)
+    SizesProblem: AnsiString;  // Mach-O: why its assembler gave no sizes, or ''
   end;
 
 procedure FreeObjectFile(AObjectFile: PObjectFile);
@@ -856,12 +858,17 @@ end;
 
 function IsAnonymous(const AName: AnsiString): Boolean; forward;
 
-// fpc 3.2.2 for x86-64 Linux gives every variable with an initial value a section of its own
-// and pads it to 16 bytes, so the distance to the section's end stays the same when an
-// Integer becomes an Int64. ELF states each symbol's size as well. COFF doesn't: for a Windows
-// program the driver compares the sizes in fpc's assembler output before it sends the objects.
+// A size is the distance to the next symbol or the section's end, which counts the padding
+// after the datum: fpc 3.2.2 for x86-64 Linux gives every variable with an initial value a
+// section of its own and pads it to 16 bytes, and a Word before an Int64 spans 8 bytes, as does
+// the LongInt it becomes. A neighbour that comes or goes changes the distance and not the
+// datum. So the size a datum states decides where both versions have one: ELF states it in the
+// symbol, and for Mach-O, which doesn't, the assembler beside the object does
+// (ReadAssemblerSizes). COFF states none: for a Windows program the driver compares the sizes
+// in fpc's assembler output before it sends the objects.
 function SizeChanged(AOld, ANew: PObjectSymbol): Boolean;
 begin
+  if AOld^.SizeKnown and ANew^.SizeKnown then Exit(AOld^.DeclaredSize <> ANew^.DeclaredSize);
   Result := (AOld^.Size <> ANew^.Size)
     or ((AOld^.DeclaredSize <> 0) and (ANew^.DeclaredSize <> 0) and (AOld^.DeclaredSize <> ANew^.DeclaredSize));
 end;
@@ -869,7 +876,7 @@ end;
 // "from 4 to 8 bytes", in the sizes that changed
 function SizeChange(AOld, ANew: PObjectSymbol): AnsiString;
 begin
-  if (AOld^.DeclaredSize <> 0) and (ANew^.DeclaredSize <> 0) and (AOld^.DeclaredSize <> ANew^.DeclaredSize) then
+  if (AOld^.SizeKnown and ANew^.SizeKnown) or ((AOld^.DeclaredSize <> 0) and (ANew^.DeclaredSize <> 0) and (AOld^.DeclaredSize <> ANew^.DeclaredSize)) then
     Result := 'from ' + UnsignedToString(AOld^.DeclaredSize) + ' to ' + UnsignedToString(ANew^.DeclaredSize) + ' bytes'
   else
     Result := 'from ' + UnsignedToString(AOld^.Size) + ' to ' + UnsignedToString(ANew^.Size) + ' bytes';
@@ -1263,6 +1270,305 @@ begin
   FinishObjectFile(AObjectFile);
   Result := True;
 end;
+
+// ---------------------------------------------------------------- Mach-O: sizes from the assembler
+// A Mach-O symbol states no size, and the distance to the next symbol counts the padding
+// before it. fpc assembles every Darwin object from assembler it writes, and hotfpc has it keep
+// that file beside the object (-a). There each datum is a label and the data it lists, or one
+// directive that names its size (.lcomm, .zerofill). A datum ends at the next label, alignment
+// or section; labels in a row name one datum. A datum with data that can't be counted (a
+// directive not known here, or data after an alignment with no label) gets no size, and
+// neither does any datum of an object whose assembler can't be read.
+const
+  AssemblerExtension = '.s';
+  AssemblerComment = '#';
+  AssemblerLabelEnd = ':';
+  AssemblerQuote = '"';
+  AssemblerEscape = '\';
+  AssemblerSeparator = ',';
+  AssemblerOctalDigits = 3;
+  // the data directives fpc writes for Darwin, and the bytes of each value they list (.word
+  // is 2 bytes on x86-64 and 4 on arm64, so it is not counted)
+  AssemblerDataDirectives: array[0..6] of AnsiString = ('.byte', '.short', '.2byte', '.long', '.4byte', '.quad', '.8byte');
+  AssemblerDataWidths: array[0..6] of Byte = (1, 2, 2, 4, 4, 8, 8);
+  // a number of zero bytes
+  AssemblerFillDirectives: array[0..2] of AnsiString = ('.zero', '.space', '.skip');
+  AssemblerStringDirective = '.ascii';
+  AssemblerTerminatedStringDirective = '.asciz';
+  // name, size[, alignment]
+  AssemblerCommonDirectives: array[0..1] of AnsiString = ('.lcomm', '.comm');
+  // segment, section, name, size[, alignment]; without a name it only makes the section
+  AssemblerZeroFillDirective = '.zerofill';
+  AssemblerZeroFillNameOperand = 2;
+  AssemblerAlignDirectives: array[0..4] of AnsiString = ('.align', '.p2align', '.balign', '.balignw', '.balignl');
+  AssemblerSectionDirectives: array[0..14] of AnsiString = ('.section', '.text', '.data', '.const', '.const_data',
+    '.cstring', '.bss', '.static_data', '.literal4', '.literal8', '.literal16', '.mod_init_func', '.mod_term_func',
+    '.tdata', '.tbss');
+  // directives that emit no bytes
+  AssemblerNeutralDirectives: array[0..13] of AnsiString = ('.globl', '.private_extern', '.reference',
+    '.weak_definition', '.weak_reference', '.no_dead_strip', '.alt_entry', '.subsections_via_symbols', '.file',
+    '.loc', '.set', '.indirect_symbol', '.build_version', '.macosx_version_min');
+  AssemblerFrameDirectivePrefix = '.cfi_';
+
+type
+  TAssemblerOperands = array of AnsiString;
+
+// AText without the spaces and tabs around it
+function TrimSpaces(const AText: AnsiString): AnsiString;
+var
+  First, Last: SizeInt;
+begin
+  First := 1;
+  Last := Length(AText);
+  while (First <= Last) and (AText[First] in [' ', #9]) do Inc(First);
+  while (Last >= First) and (AText[Last] in [' ', #9]) do Dec(Last);
+  Result := Copy(AText, First, Last - First + 1);
+end;
+
+function InList(const AText: AnsiString; const AList: array of AnsiString): SizeInt;
+begin
+  for Result := 0 to High(AList) do
+    if AList[Result] = AText then Exit;
+  Result := -1;
+end;
+
+// A number, decimal or 0x hexadecimal, with spaces around it; False when it is none or too large.
+function ParseAssemblerNumber(const AText: AnsiString; out AValue: QWord): Boolean;
+var
+  Code: Word;
+begin
+  Val(TrimSpaces(AText), AValue, Code);
+  Result := Code = 0;
+end;
+
+// The operands of a directive split at the commas outside strings.
+function AssemblerOperands(const AText: AnsiString): TAssemblerOperands;
+var
+  I, Start: SizeInt;
+  Quoted: Boolean;
+begin
+  SetLength(Result, 0);
+  if AText = '' then Exit;
+  Quoted := False;
+  Start := 1;
+  I := 1;
+  while I <= Length(AText) do
+  begin
+    if Quoted and (AText[I] = AssemblerEscape) then Inc(I)
+    else if AText[I] = AssemblerQuote then Quoted := not Quoted
+    else if not Quoted and (AText[I] = AssemblerSeparator) then
+    begin
+      SetLength(Result, Length(Result) + 1);
+      Result[High(Result)] := Copy(AText, Start, I - Start);
+      Start := I + 1;
+    end;
+    Inc(I);
+  end;
+  SetLength(Result, Length(Result) + 1);
+  Result[High(Result)] := Copy(AText, Start, Length(AText) - Start + 1);
+end;
+
+// The bytes the strings of an .ascii line give: an escape is one byte, an octal one up to three
+// digits long.
+function AssemblerStringBytes(const AText: AnsiString; ATerminated: Boolean): QWord;
+var
+  I, Digits: SizeInt;
+  Quoted: Boolean;
+begin
+  Result := 0;
+  Quoted := False;
+  I := 1;
+  while I <= Length(AText) do
+  begin
+    if AText[I] = AssemblerQuote then
+    begin
+      if Quoted and ATerminated then Inc(Result);
+      Quoted := not Quoted;
+    end
+    else if Quoted then
+    begin
+      if (AText[I] = AssemblerEscape) and (I < Length(AText)) then
+      begin
+        Inc(I);
+        if AText[I] in ['0'..'7'] then
+        begin
+          Digits := 1;
+          while (Digits < AssemblerOctalDigits) and (I < Length(AText)) and (AText[I + 1] in ['0'..'7']) do
+          begin
+            Inc(I);
+            Inc(Digits);
+          end;
+        end
+        else if AText[I] = 'x' then
+          while (I < Length(AText)) and (AText[I + 1] in ['0'..'9', 'a'..'f', 'A'..'F']) do Inc(I);
+      end;
+      Inc(Result);
+    end;
+    Inc(I);
+  end;
+end;
+
+procedure ReadAssemblerSizes(AObjectFile: PObjectFile);
+var
+  Path, Line, Directive, Operands: AnsiString;
+  Buffer, Cursor, LineStart, LineEnd, Limit: PByte;
+  BufferSize: PtrUInt;
+  Pending, Ended: array of PObjectSymbol;
+  PendingCount, EndedCount, Index, DirectiveIndex: SizeInt;
+  Bytes, Value: QWord;
+  Open, Filled, Countable: Boolean;
+  Parts: TAssemblerOperands;
+  Symbol: PObjectSymbol;
+
+  function Find(const AName: AnsiString): PObjectSymbol;
+  var
+    Name: AnsiString;
+  begin
+    Name := TrimSpaces(AName);
+    if Name = '' then Exit(nil);
+    Result := PObjectSymbol(MapGet(AObjectFile^.ByName, MachSymbolName(PChar(Name))));
+  end;
+
+  procedure SetSize(ASymbol: PObjectSymbol; AKnown: Boolean; ASize: QWord);
+  begin
+    if ASymbol = nil then Exit;
+    ASymbol^.SizeKnown := AKnown;
+    if AKnown then ASymbol^.DeclaredSize := ASize else ASymbol^.DeclaredSize := 0;
+  end;
+
+  // Ends the open datum; after an alignment it is kept in Ended, for data that follows with
+  // no label of its own.
+  procedure Close(AByAlignment: Boolean);
+  var
+    K: SizeInt;
+  begin
+    EndedCount := 0;
+    if Open then
+      for K := 0 to PendingCount - 1 do
+      begin
+        SetSize(Pending[K], Countable, Bytes);
+        if AByAlignment then
+        begin
+          if EndedCount = Length(Ended) then SetLength(Ended, 2 * EndedCount + 1);
+          Ended[EndedCount] := Pending[K];
+          Inc(EndedCount);
+        end;
+      end;
+    Open := False;
+    PendingCount := 0;
+    Bytes := 0;
+    Filled := False;
+    Countable := True;
+  end;
+
+  // Bytes of the open datum; outside one, the datum an alignment ended has more after it
+  procedure Add(ACountable: Boolean; ABytes: QWord);
+  var
+    K: SizeInt;
+  begin
+    if Open then
+    begin
+      Filled := True;
+      if ACountable then Inc(Bytes, ABytes) else Countable := False;
+      Exit;
+    end;
+    for K := 0 to EndedCount - 1 do SetSize(Ended[K], False, 0);
+    EndedCount := 0;
+  end;
+
+begin
+  Path := AObjectFile^.Path;
+  Index := Length(Path);
+  while (Index > 0) and not (Path[Index] in ['.', '/']) do Dec(Index);
+  if (Index > 0) and (Path[Index] = '.') then SetLength(Path, Index - 1);
+  Path := Path + AssemblerExtension;
+  if not ReadWholeFile(Path, Buffer, BufferSize) then
+  begin
+    AObjectFile^.SizesProblem := 'cannot read ' + Path;
+    Exit;
+  end;
+  SetLength(Pending, 0);
+  SetLength(Ended, 0);
+  PendingCount := 0;
+  EndedCount := 0;
+  Open := False;
+  Close(False);
+  Cursor := Buffer;
+  Limit := Buffer + BufferSize;
+  while Cursor < Limit do
+  begin
+    LineStart := Cursor;
+    while (Cursor < Limit) and (Cursor^ <> 10) do Inc(Cursor);
+    LineEnd := Cursor;
+    if Cursor < Limit then Inc(Cursor);
+    while (LineStart < LineEnd) and (LineStart^ in [32, 9]) do Inc(LineStart);
+    while (LineEnd > LineStart) and ((LineEnd - 1)^ in [32, 9, 13]) do Dec(LineEnd);
+    if (LineStart = LineEnd) or (Chr(LineStart^) = AssemblerComment) then Continue;
+    // a label, perhaps with a statement after it
+    Index := 0;
+    while (LineStart + Index < LineEnd) and not ((LineStart + Index)^ in [32, 9]) do Inc(Index);
+    if Chr((LineStart + Index - 1)^) = AssemblerLabelEnd then
+    begin
+      SetString(Line, PChar(LineStart), Index - 1);
+      if Open and (Filled or not Countable) then Close(False);
+      Open := True;
+      EndedCount := 0;
+      Symbol := Find(Line);
+      if Symbol <> nil then
+      begin
+        if PendingCount = Length(Pending) then SetLength(Pending, 2 * PendingCount + 1);
+        Pending[PendingCount] := Symbol;
+        Inc(PendingCount);
+      end;
+      Inc(LineStart, Index);
+      while (LineStart < LineEnd) and (LineStart^ in [32, 9]) do Inc(LineStart);
+      if LineStart = LineEnd then Continue;
+      Index := 0;
+      while (LineStart + Index < LineEnd) and not ((LineStart + Index)^ in [32, 9]) do Inc(Index);
+    end;
+    if Chr(LineStart^) <> '.' then
+    begin
+      // an instruction
+      Add(False, 0);
+      Continue;
+    end;
+    SetString(Directive, PChar(LineStart), Index);
+    SetString(Operands, PChar(LineStart + Index), LineEnd - LineStart - Index);
+    Operands := TrimSpaces(Operands);
+    DirectiveIndex := InList(Directive, AssemblerDataDirectives);
+    if DirectiveIndex >= 0 then
+      Add(Operands <> '', AssemblerDataWidths[DirectiveIndex] * QWord(Length(AssemblerOperands(Operands))))
+    else if InList(Directive, AssemblerFillDirectives) >= 0 then
+    begin
+      Parts := AssemblerOperands(Operands);
+      Add((Length(Parts) >= 1) and ParseAssemblerNumber(Parts[0], Value), Value);
+    end
+    else if (Directive = AssemblerStringDirective) or (Directive = AssemblerTerminatedStringDirective) then
+      Add(True, AssemblerStringBytes(Operands, Directive = AssemblerTerminatedStringDirective))
+    else if InList(Directive, AssemblerCommonDirectives) >= 0 then
+    begin
+      Close(False);
+      Parts := AssemblerOperands(Operands);
+      if Length(Parts) >= 2 then SetSize(Find(Parts[0]), ParseAssemblerNumber(Parts[1], Value), Value);
+    end
+    else if Directive = AssemblerZeroFillDirective then
+    begin
+      Close(False);
+      Parts := AssemblerOperands(Operands);
+      if Length(Parts) > AssemblerZeroFillNameOperand + 1 then
+        SetSize(Find(Parts[AssemblerZeroFillNameOperand]), ParseAssemblerNumber(Parts[AssemblerZeroFillNameOperand + 1], Value), Value);
+    end
+    else if InList(Directive, AssemblerAlignDirectives) >= 0 then
+    begin
+      if Open then Close(True);
+    end
+    else if InList(Directive, AssemblerSectionDirectives) >= 0 then Close(False)
+    else if (InList(Directive, AssemblerNeutralDirectives) < 0) and not StartsWith(Directive, AssemblerFrameDirectivePrefix) then
+      Add(False, 0);
+  end;
+  Close(False);
+  FreeMem(Buffer);
+end;
 {$endif}
 
 // ---------------------------------------------------------------- ELF
@@ -1317,8 +1623,10 @@ const
   SHF_ALLOC = 2;
   SHF_EXECINSTR = 4;
   SHF_TLS = $400;
+  STT_OBJECT = 1;
   STT_SECTION = 3;
   STT_FILE = 4;
+  STT_TLS = 6;
   STB_GLOBAL = 1;
   STB_WEAK = 2;
   SHN_LORESERVE = $ff00;
@@ -1527,6 +1835,9 @@ begin
       Symbol^.Section := Symbols[I].st_shndx;
       Symbol^.Value := Symbols[I].st_value;
       Symbol^.DeclaredSize := Symbols[I].st_size;
+      // a datum states its size (.size); a label doesn't, and neither does an object of size
+      // 0, which fpc 3.2.2 makes of a label inside a datum
+      Symbol^.SizeKnown := ((SymbolType = STT_OBJECT) or (SymbolType = STT_TLS)) and (Symbols[I].st_size <> 0);
       Symbol^.Kind := AObjectFile^.Sections[Symbol^.Section].Kind;
       AddDefined(AObjectFile, I);
     end;
@@ -1896,6 +2207,7 @@ begin
   if DotIndex > 0 then SetLength(ObjectFile^.UnitName, DotIndex - 1);
 {$if defined(darwin)}
   Parsed := ParseMachO(ObjectFile);
+  if Parsed then ReadAssemblerSizes(ObjectFile);
 {$elseif defined(windows)}
   Parsed := ParseCOFF(ObjectFile);
 {$else}
@@ -2091,7 +2403,7 @@ end;
 function SymbolDigest(AObjectFile: PObjectFile; ASymbol: PObjectSymbol; ADepth: LongInt): QWord;
 var
   Section: PSection;
-  Hash, Key, LowOffset, HighOffset, Cursor, Width: QWord;
+  Hash, Key, LowOffset, HighOffset, Cursor, Width, Extent: QWord;
   Bytes: PByte;
   Index: SizeInt;
   Offset, KindValue: LongWord;
@@ -2100,10 +2412,13 @@ var
   SecondRelocation: TRelocation;
 begin
   Section := @AObjectFile^.Sections[ASymbol^.Section];
-  Hash := FNVHash(PByte(@ASymbol^.Size), 8, FNVOffsetBasis);
+  // a datum that states its size is its bytes, not the padding up to the next symbol
+  Extent := ASymbol^.Size;
+  if ASymbol^.SizeKnown and (ASymbol^.DeclaredSize < Extent) then Extent := ASymbol^.DeclaredSize;
+  Hash := FNVHash(PByte(@Extent), 8, FNVOffsetBasis);
   Bytes := SymbolBytes(AObjectFile, ASymbol);
   LowOffset := ASymbol^.Value;
-  HighOffset := LowOffset + ASymbol^.Size;
+  HighOffset := LowOffset + Extent;
   Cursor := LowOffset;
   Index := FirstRelocation(Section^, LowOffset);
   while (Index < Length(Section^.Relocations)) and (Section^.Relocations[Index].Offset < HighOffset) do
@@ -2170,6 +2485,15 @@ begin
   Index := Pos(SectionNameInfix, Result);
   if Index > 0 then Delete(Result, 1, Index + Length(SectionNameInfix) - 1) else Delete(Result, 1, Length(SectionSymbolPrefix));
   Result := UpCase(Result);
+end;
+
+// A variable, with or without an initial value, or a typed constant.
+function IsVariable(const AName: AnsiString): Boolean;
+var
+  Name: AnsiString;
+begin
+  Name := MangledName(AName);
+  Result := StartsWith(Name, PrefixVariable) or StartsWith(Name, PrefixTypedConstant);
 end;
 
 // WORKER_$$_STEP$LONGINT$$ANSISTRING -> WORKER.STEP(LONGINT):ANSISTRING (good enough to read)
@@ -3142,6 +3466,7 @@ type
 var
   Registry: TMap;
   Units: TMap;      // unit name -> PObjectFile, the live version
+  GoneData: TMap;   // name -> PObjectSymbol: named data a save removed, as the last version that had it
   Veneers: TMap;    // target address -> veneer, for calls out of reach of bl
   Indirects: TMap;  // X$indirect the program does not have -> the pointer to X made for it
   PendingSymbols: array of PRegistrySymbol;
@@ -3357,6 +3682,58 @@ end;
 type
   TCounts = record Functions, Changed, Added, Kept, NewData, Notes: LongInt; end;
 
+// Mach-O: a variable whose size the assembler didn't give, in the version a load replaces or
+// in the new one, needs a restart: the distance to the next symbol may hide a change of size.
+// Other data, such as a table, is compared by its bytes. AProblem: why the new version has no
+// sizes, or ''.
+function SizeUnknown(AOld, ANew: PObjectSymbol; const AProblem: AnsiString): Boolean;
+begin
+  Result := False;
+{$ifdef darwin}
+  if AOld^.SizeKnown and ANew^.SizeKnown then Exit;
+  if not IsVariable(ANew^.Name) then Exit;
+  Result := True;
+  if not ANew^.SizeKnown and (AProblem <> '') then Restart('the size of variable ' + Pretty(ANew^.Name) + ' is unknown: ' + AProblem)
+  else if not ANew^.SizeKnown then Restart('the size of variable ' + Pretty(ANew^.Name) + ' is unknown: fpc''s assembler gives none')
+  else Restart('the size of variable ' + Pretty(ANew^.Name) + ' is unknown: the assembler of the version it replaces gave none');
+{$endif}
+end;
+
+// The restart for data of the program whose new version has another size than its storage.
+procedure RestartForSize(const AObjectFile: PObjectFile; const AOld, ANew: PObjectSymbol);
+var
+  DataName: AnsiString;
+begin
+  DataName := MangledName(ANew^.Name);
+  if StartsWith(DataName, PrefixVariable) or StartsWith(DataName, PrefixTypedConstant) then
+    Restart('variable ' + Pretty(ANew^.Name) + ' changed size ' + SizeChange(AOld, ANew))
+  else if StartsWith(DataName, PrefixThreadVarList) then Restart('the thread variables of unit ' + AObjectFile^.UnitName + ' changed')
+  else Restart(Pretty(ANew^.Name) + ' changed size ' + SizeChange(AOld, ANew));
+end;
+
+// Keeps a copy of each named datum of AOld, the version a load replaces, that ANew no longer
+// has, thread variables included: the program keeps its storage, at its address or offset and
+// its size, and a later version that brings it back is bound to it.
+procedure KeepGoneData(const AOld, ANew: PObjectFile);
+var
+  I: SizeInt;
+  Symbol, Gone: PObjectSymbol;
+begin
+  for I := 0 to High(AOld^.Symbols) do
+  begin
+    Symbol := @AOld^.Symbols[I];
+    if not Symbol^.Defined or not Symbol^.External or not (Symbol^.Kind in [KindData, KindTLS]) or IsAnonymous(Symbol^.Name)
+      or IsUnwindSection(AOld^.Sections[Symbol^.Section].Name) or (MapGet(ANew^.ByName, Symbol^.Name) <> nil) then Continue;
+    Gone := MapGet(GoneData, Symbol^.Name);
+    if Gone = nil then
+    begin
+      New(Gone);
+      MapPut(GoneData, Symbol^.Name, Gone);
+    end;
+    Gone^ := Symbol^;
+  end;
+end;
+
 // Decide, for every named symbol the object defines, which address it has from now on.
 procedure BindSymbols(AObjectFile: PObjectFile; var ACounts: TCounts);
 var
@@ -3372,6 +3749,7 @@ var
   NewInstanceSize, OldInstanceSize: Int64;
   Removed: LongInt;
   HostSymbol: PHostSymbol;
+  GoneSymbol: PObjectSymbol;
   MainBlockNoted: Boolean;
   DataName: AnsiString;
 {$ifdef windows}
@@ -3417,6 +3795,10 @@ begin
       // The system lays out every thread's copy when the thread starts: a thread variable
       // keeps its offset, and a new one cannot be given room.
       HostSymbol := MapGet(HostSymbols, Symbol^.Name);
+      // one a save removed has the size it had then
+      GoneSymbol := nil;
+      if PreviousSymbol = nil then GoneSymbol := MapGet(GoneData, Symbol^.Name);
+      if GoneSymbol <> nil then PreviousSymbol := GoneSymbol;
       if (HostSymbol = nil) or not HostSymbol^.IsTLS then Restart('unit ' + AObjectFile^.UnitName + ' gained the thread variable ' + Pretty(Symbol^.Name))
       else if (PreviousSymbol <> nil) and SizeChanged(PreviousSymbol, Symbol) then Restart('the thread variable ' + Pretty(Symbol^.Name) + ' changed size ' + SizeChange(PreviousSymbol, Symbol))
       else
@@ -3427,6 +3809,11 @@ begin
         Symbol^.Resolved := True;
         Symbol^.BoundToExisting := True;
         Inc(ACounts.Kept);
+        if GoneSymbol <> nil then
+        begin
+          Say('note ' + Pretty(Symbol^.Name) + ' is back after a save removed it; it keeps its running value');
+          Inc(ACounts.Notes);
+        end;
       end;
       Continue;
     end;
@@ -3514,7 +3901,21 @@ begin
     Inc(ACounts.Kept);
     if PreviousSymbol = nil then
     begin
-      Say('note ' + Pretty(Symbol^.Name) + ' exists in the program but not in the version of ' + AObjectFile^.UnitName + ' the agent knows; kept without a check');
+      // The program keeps the storage of data a save removed: what comes back under its name
+      // must fit it.
+      GoneSymbol := MapGet(GoneData, Symbol^.Name);
+      if (GoneSymbol <> nil) and SizeUnknown(GoneSymbol, Symbol, AObjectFile^.SizesProblem) then Continue;
+      if (GoneSymbol <> nil) and SizeChanged(GoneSymbol, Symbol) then
+      begin
+        RestartForSize(AObjectFile, GoneSymbol, Symbol);
+        Continue;
+      end;
+      // Of a variable that comes back, its size is all there is to compare; a table, such as
+      // a virtual method table, would need its contents compared, which the agent didn't keep.
+      if (GoneSymbol <> nil) and IsVariable(Symbol^.Name) then
+        Say('note ' + Pretty(Symbol^.Name) + ' is back after a save removed it; it keeps its running value')
+      else
+        Say('note ' + Pretty(Symbol^.Name) + ' exists in the program but not in the version of ' + AObjectFile^.UnitName + ' the agent knows; kept without a check');
       Inc(ACounts.Notes);
       Continue;
     end;
@@ -3552,12 +3953,10 @@ begin
       Inc(VMTUpdateCount);
       Continue;
     end;
+    if SizeUnknown(PreviousSymbol, Symbol, AObjectFile^.SizesProblem) then Continue;
     if SizeChanged(PreviousSymbol, Symbol) then
     begin
-      if StartsWith(DataName, PrefixVariable) or StartsWith(DataName, PrefixTypedConstant) then
-        Restart('variable ' + Pretty(Name) + ' changed size ' + SizeChange(PreviousSymbol, Symbol))
-      else if StartsWith(DataName, PrefixThreadVarList) then Restart('the thread variables of unit ' + AObjectFile^.UnitName + ' changed')
-      else Restart(Pretty(Name) + ' changed size ' + SizeChange(PreviousSymbol, Symbol));
+      RestartForSize(AObjectFile, PreviousSymbol, Symbol);
       Continue;
     end;
     if Contains(Name, IndirectSuffix) then Continue;
@@ -6016,6 +6415,7 @@ begin
       OldObject := ObjectFiles[I]^.Previous;
       ObjectFiles[I]^.Previous := nil;
       MapPut(Units, ObjectFiles[I]^.UnitName, ObjectFiles[I]);
+      if OldObject <> nil then KeepGoneData(OldObject, ObjectFiles[I]);
       FreeObjectFile(OldObject);
     end;
     for I := 0 to DataCopyCount - 1 do

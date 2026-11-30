@@ -107,6 +107,48 @@ begin
   end;
 end;
 
+{ The whole file, as long as it is when opened. False when it can't be read whole; AContents
+  is then empty. For a file no save is writing, such as fpc's assembler after a compile. }
+function ReadCompleteFile(const APath: string; out AContents: string): Boolean;
+var
+  Stream: TFileStream;
+begin
+  AContents := '';
+  try
+    Stream := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+    try
+      SetLength(AContents, Stream.Size);
+      if Length(AContents) > 0 then
+        Stream.ReadBuffer(AContents[1], Length(AContents));
+      Result := True;
+    finally
+      Stream.Free;
+    end;
+  except
+    AContents := '';
+    Result := False;
+  end;
+end;
+
+{ Writes AContents as the whole file. False when it couldn't. }
+function WriteCompleteFile(const APath, AContents: string): Boolean;
+var
+  Stream: TFileStream;
+begin
+  try
+    Stream := TFileStream.Create(APath, fmCreate);
+    try
+      if Length(AContents) > 0 then
+        Stream.WriteBuffer(AContents[1], Length(AContents));
+      Result := True;
+    finally
+      Stream.Free;
+    end;
+  except
+    Result := False;
+  end;
+end;
+
 procedure CopyFileContents(const ASource, ADestination: string);
 var
   Source, Destination: TFileStream;
@@ -252,7 +294,7 @@ end;
   the program's. }
 
 const
-  HotFPCVersion = '1.1.0';
+  HotFPCVersion = '1.2.1';
   UsageText = 'usage: hotfpc [--version] [--fpc FPC] [--ppudump PPUDUMP] [--run LAUNCHER] [--quiet] '
     + '[--no-restart] [--settle MS] [--log FILE] [fpc options] program.pas [-- program arguments]';
   { The environment variables the driver reads. }
@@ -275,6 +317,7 @@ type
     FQuiet: Boolean;
     FRestart: Boolean;
     FTargetWindows: Boolean;
+    FKeepAssembler: Boolean;
     FWinePaths: Boolean;
     FSettleSeconds: Double;
     FCompilerOptions: TStringList;
@@ -300,6 +343,10 @@ type
     { Whether an edit that needs a restart starts the program over (false with --no-restart). }
     property Restart: Boolean read FRestart;
     property TargetWindows: Boolean read FTargetWindows;
+    { Whether fpc keeps the assembler it assembles each object from (-a): a macOS program,
+      whose agent reads the sizes of its data there, as a Mach-O object states none. The host
+      decides it; a test may set it. }
+    property KeepAssembler: Boolean read FKeepAssembler write FKeepAssembler;
     property WinePaths: Boolean read FWinePaths;
     property SettleSeconds: Double read FSettleSeconds;
     { Everything on the command line that is an option for fpc, in order. }
@@ -309,6 +356,7 @@ type
 
 const
   SeparatorArgument = '--';
+  HostIsDarwin = {$ifdef darwin}True{$else}False{$endif};
   WindowsTargetPrefix = '-T';
   WindowsTargetName = 'win';
   WineLauncher = 'wine';
@@ -347,6 +395,7 @@ begin
     FTargetWindows := True
   else if FTargetWindows and (FLauncher = '') then
     FLauncher := WineLauncher;
+  FKeepAssembler := HostIsDarwin and not FTargetWindows;
   FWinePaths := Pos(WineName, LowerCase(ExtractFileName(FLauncher))) > 0;
 end;
 
@@ -1148,7 +1197,10 @@ type
       kept until Accept. The unit is named by its file, such as "foo.ppu". The caller frees the
       list. }
     function Differences(const APPUName: string): TStringList;
-    { The swap happened: the new layout of the unit is the running one. }
+    { The swap happened: the new layout of the unit is the running one. It keeps the
+      declarations of the layout before it that the new one doesn't have: the program keeps
+      a variable a save removed at its address, and the types it names, so a save that brings
+      one back with another type or layout needs a restart, as when it changes in place. }
     procedure Accept(const APPUName: string);
     { The declarations (names as in a layout) that ANew has with other text than AOld. A
       declaration only one of them has is not a difference: adding one is a restart only
@@ -1963,12 +2015,18 @@ end;
 
 procedure TLayoutHistory.Accept(const APPUName: string);
 var
-  Pending, Live: Integer;
+  Pending, Live, I: Integer;
+  Old, Fresh: TLayout;
 begin
   Pending := FPending.IndexOf(APPUName);
   Live := FLive.IndexOf(APPUName);
   if (Pending >= 0) and (Live >= 0) then
   begin
+    Old := TLayout(FLive.Objects[Live]);
+    Fresh := TLayout(FPending.Objects[Pending]);
+    for I := 0 to Old.Count - 1 do
+      if Fresh.IndexOfName(Old.Names[I]) < 0 then
+        Fresh.Add(Old[I]);
     FLive.Objects[Live].Free;
     FLive.Objects[Live] := FPending.Objects[Pending];
     FPending.Delete(Pending);
@@ -2707,6 +2765,7 @@ type
     FDirectory: string;
     FOptions: TStrings;
     FTargetWindows: Boolean;
+    FKeepAssembler: Boolean;
     FWorkspace: TWorkspace;
     function Execute(const AArguments: array of string; out AOutput: string): Integer;
     { The options every compile of the program starts with, then the user's: symbols kept, the
@@ -2786,6 +2845,7 @@ const
   KeepSymbolsOption = '-Xs-';
   NoLinkOption = '-Cn';
   LinkMapOption = '-Xm';
+  KeepAssemblerOption = '-a';
   { write assembler and stop, and write it for the GNU assembler: fpc 3.2.2 for Windows
     otherwise keeps writing object files with its internal one }
   AssemblerOnlyOption = '-s';
@@ -2882,6 +2942,7 @@ begin
   FCompiler := AOptions.Compiler;
   FOptions := AOptions.CompilerOptions;
   FTargetWindows := AOptions.TargetWindows;
+  FKeepAssembler := AOptions.KeepAssembler;
   FWorkspace := AWorkspace;
   FDirectory := GetCurrentDir;
 end;
@@ -3057,6 +3118,10 @@ begin
   { the linker's map: where it put sections that fpc 3.2 gives no symbol (the agent reads it) }
   else if FTargetWindows then
     Result.Add(LinkMapOption);
+  { the assembler of each object, beside it: the sizes of a Mach-O object's data (the agent
+    reads them) }
+  if FKeepAssembler then
+    Result.Add(KeepAssemblerOption);
   Result.Add(FWorkspace.Source);
 end;
 
@@ -3339,7 +3404,12 @@ type
     function SourcesChangedDuringCompile: Boolean;
     procedure ForgetNewUnits;
     function CompileSources(out ACompileSeconds: Double): Boolean;
-    function CollectChangedObjects(const AChanged: TStrings; const ACompileSeconds: Double): Boolean;
+    function CollectChangedObjects(const AChanged, AUnchanged: TStrings; const ACompileSeconds: Double): Boolean;
+    procedure AcceptRecord(const AObjectName: string);
+    function ObjectChanged(const AObjectName: string): Boolean;
+    function RecordChanged(const AObjectName: string): Boolean;
+    procedure ForgetUnacceptedRecords;
+    procedure AcceptRecords(const AUnits: TStrings);
     function LayoutsAllowSwap(const AChanged: TStrings; const ACompileSeconds: Double;
       out AInterfaceSeconds: Double): Boolean;
     function HasInitialisedData(const AObjects: TStrings): Boolean;
@@ -3351,8 +3421,8 @@ type
     procedure RefuseUncheckedSizes(const AReason: string; const ACompileSeconds: Double);
     function SizesAllowSwap(const AChanged: TStrings; const ACompileSeconds: Double;
       var AInterfaceSeconds: Double): Boolean;
-    function Swap(const AChanged: TStrings; const ASeen, ASettled, ACompileSeconds, AInterfaceSeconds: Double): Boolean;
-    procedure Accept(const AChanged: TStrings; const AStage: string);
+    function Swap(const AChanged, AUnchanged: TStrings; const ASeen, ASettled, ACompileSeconds, AInterfaceSeconds: Double): Boolean;
+    procedure Accept(const AChanged, AUnchanged: TStrings; const AStage: string);
     procedure Reject(const AReply: TStrings; const AVerdict, AStage: string; const ACompileSeconds: Double);
     function Reload(const ASeen, ASettled: Double): Boolean;
     function ReplaceExecutable: Boolean;
@@ -3486,6 +3556,55 @@ begin
     KeepLiveSizes(SizesKnown, Problem);
 end;
 
+{ Copies an object file with the assembler fpc assembled it from, which the agent reads beside
+  it on macOS. Where there is none, or it can't be copied whole, the copy has none either, and
+  the agent finds the sizes of its variables unknown: a part of it could give wrong ones. }
+procedure CopyObjectFile(const ASource, ADestination: string);
+var
+  Source, Destination, Text, Copied: string;
+begin
+  CopyFileContents(ASource, ADestination);
+  Source := ChangeFileExt(ASource, AssemblerExtension);
+  Destination := ChangeFileExt(ADestination, AssemblerExtension);
+  DeleteFile(Destination);
+  if FileExists(Source) and ReadCompleteFile(Source, Text) then
+    if not WriteCompleteFile(Destination, Text) or not ReadCompleteFile(Destination, Copied)
+      or (Copied <> Text) then
+      DeleteFile(Destination);
+end;
+
+{ Whether two of fpc's assembler files are the same but for comments, such as the source lines
+  -al adds: a comment changes neither the object nor the sizes. False when one can't be read
+  whole. }
+function SameAssembler(const AFirst, ASecond: string): Boolean;
+
+  function WithoutComments(const AText: string): string;
+  var
+    Lines, Kept: TStringList;
+    I: Integer;
+  begin
+    Lines := TStringList.Create;
+    Kept := TStringList.Create;
+    try
+      Lines.Text := AText;
+      for I := 0 to Lines.Count - 1 do
+        if not StartsWith(TrimLeft(Lines[I]), AssemblerComment) then
+          Kept.Add(Lines[I]);
+      Result := Kept.Text;
+    finally
+      Kept.Free;
+      Lines.Free;
+    end;
+  end;
+
+var
+  FirstText, SecondText: string;
+begin
+  if not (ReadCompleteFile(AFirst, FirstText) and ReadCompleteFile(ASecond, SecondText)) then
+    Exit(False);
+  Result := (FirstText = SecondText) or (WithoutComments(FirstText) = WithoutComments(SecondText));
+end;
+
 procedure TDriver.CopyObjectsToLive;
 var
   Search: TSearchRec;
@@ -3493,7 +3612,9 @@ begin
   if FindFirst(FWorkspace.UnitsDirectory + '*', faAnyFile, Search) = 0 then
   begin
     repeat
-      if (ExtractFileExt(Search.Name) = ObjectExtension) or (ExtractFileExt(Search.Name) = RecordExtension) then
+      if ExtractFileExt(Search.Name) = ObjectExtension then
+        CopyObjectFile(FWorkspace.UnitsDirectory + Search.Name, FWorkspace.LiveDirectory + Search.Name)
+      else if ExtractFileExt(Search.Name) = RecordExtension then
         CopyFileContents(FWorkspace.UnitsDirectory + Search.Name, FWorkspace.LiveDirectory + Search.Name);
     until FindNext(Search) <> 0;
     FindClose(Search);
@@ -3650,9 +3771,57 @@ begin
   end;
 end;
 
-{ The object files that differ from the running program's. False when the compile made one
-  of a unit the program does not have. }
-function TDriver.CollectChangedObjects(const AChanged: TStrings; const ACompileSeconds: Double): Boolean;
+{ Whether a unit's object file (a name in the units directory) differs from the running
+  program's. A Mach-O object can come out the same when a variable grows within its padding,
+  as it states no sizes: its assembler shows it, so the unit is loaded for the agent to see. }
+function TDriver.ObjectChanged(const AObjectName: string): Boolean;
+begin
+  Result := not SameFileContents(FWorkspace.UnitsDirectory + AObjectName, FWorkspace.LiveDirectory + AObjectName)
+    or (FOptions.KeepAssembler and not SameAssembler(
+      FWorkspace.UnitsDirectory + ChangeFileExt(AObjectName, AssemblerExtension),
+      FWorkspace.LiveDirectory + ChangeFileExt(AObjectName, AssemblerExtension)));
+end;
+
+{ Whether a unit's unit file differs from the running program's: fpc compiled it again. }
+function TDriver.RecordChanged(const AObjectName: string): Boolean;
+var
+  RecordName: string;
+begin
+  RecordName := ChangeFileExt(AObjectName, RecordExtension);
+  Result := FileExists(FWorkspace.UnitsDirectory + RecordName) and FileExists(FWorkspace.LiveDirectory + RecordName)
+    and not SameFileContents(FWorkspace.UnitsDirectory + RecordName, FWorkspace.LiveDirectory + RecordName);
+end;
+
+{ Before a save's compile, removes the unit file of each unit whose object file is the
+  running program's but whose unit file isn't: one an earlier save wrote and nothing
+  accepted, because its checks refused it, its compile failed or the save was given up. Such
+  a unit file would keep every later save from swapping, even once the program no longer uses
+  the unit. fpc compiles the unit again for a save that still uses it, and the checks see it
+  again. }
+procedure TDriver.ForgetUnacceptedRecords;
+var
+  Objects: TStringList;
+  I: Integer;
+begin
+  Objects := FWorkspace.UnitObjects;
+  try
+    for I := 0 to Objects.Count - 1 do
+      if FileExists(FWorkspace.LiveDirectory + Objects[I]) and not ObjectChanged(Objects[I])
+        and RecordChanged(Objects[I]) then
+        DeleteFile(FWorkspace.UnitsDirectory + ChangeFileExt(Objects[I], RecordExtension));
+  finally
+    Objects.Free;
+  end;
+end;
+
+{ The object files that differ from the running program's (AChanged), and the units fpc
+  compiled again whose object files came out the same, as their unit files show (AUnchanged;
+  a unit fpc didn't compile keeps its unit file). A variable of a unit's interface that only
+  other units' code uses can change its type, or grow within its padding, and leave the
+  unit's object file as it was: the checks of layouts and sizes cover AUnchanged too, though
+  nothing of it is loaded. False when the compile made an object file of a unit the program
+  does not have. }
+function TDriver.CollectChangedObjects(const AChanged, AUnchanged: TStrings; const ACompileSeconds: Double): Boolean;
 var
   Objects: TStringList;
   I: Integer;
@@ -3673,13 +3842,39 @@ begin
         DeleteFile(FWorkspace.UnitsDirectory + ChangeFileExt(ObjectName, RecordExtension));
         Exit(False);
       end;
-      if not SameFileContents(FWorkspace.UnitsDirectory + ObjectName, FWorkspace.LiveDirectory + ObjectName) then
-        AChanged.Add(ObjectName);
+      if ObjectChanged(ObjectName) then
+        AChanged.Add(ObjectName)
+      else if RecordChanged(ObjectName) then
+        AUnchanged.Add(ObjectName);
     end;
   finally
     Objects.Free;
   end;
   Result := True;
+end;
+
+{ The unit files of units the checks found the same as the running program's, with object
+  files that came out the same, become the running program's, so that the next save compares
+  with them. }
+procedure TDriver.AcceptRecords(const AUnits: TStrings);
+var
+  I: Integer;
+begin
+  for I := 0 to AUnits.Count - 1 do
+    AcceptRecord(AUnits[I]);
+end;
+
+{ The unit file of a unit (named by its object file) becomes the running program's, with its
+  layouts; the program file has none. }
+procedure TDriver.AcceptRecord(const AObjectName: string);
+var
+  RecordName: string;
+begin
+  RecordName := ChangeFileExt(AObjectName, RecordExtension);
+  if FileExists(FWorkspace.UnitsDirectory + RecordName) then
+    CopyFileContents(FWorkspace.UnitsDirectory + RecordName, FWorkspace.LiveDirectory + RecordName);
+  if FLayouts <> nil then
+    FLayouts.Accept(RecordName);
 end;
 
 { Each changed unit as the compiler wrote it down: a field that moved or a variable that
@@ -3929,10 +4124,9 @@ end;
 
 { The swap is applied: the staged files become the running program's, and so do the layouts
   and the sizes of the initialised data the new code adds. }
-procedure TDriver.Accept(const AChanged: TStrings; const AStage: string);
+procedure TDriver.Accept(const AChanged, AUnchanged: TStrings; const AStage: string);
 var
   I: Integer;
-  RecordName: string;
   Added: TStringList;
   Problem: string;
 begin
@@ -3948,15 +4142,12 @@ begin
   end;
   for I := 0 to AChanged.Count - 1 do
   begin
-    CopyFileContents(AStage + AChanged[I], FWorkspace.LiveDirectory + AChanged[I]);
-    RecordName := ChangeFileExt(AChanged[I], RecordExtension);
-    if FileExists(FWorkspace.UnitsDirectory + RecordName) then
-      CopyFileContents(FWorkspace.UnitsDirectory + RecordName, FWorkspace.LiveDirectory + RecordName);
-    if FLayouts <> nil then
-      FLayouts.Accept(RecordName);
+    CopyObjectFile(AStage + AChanged[I], FWorkspace.LiveDirectory + AChanged[I]);
+    AcceptRecord(AChanged[I]);
     if FBased.IndexOf(AChanged[I]) < 0 then
       FBased.Add(AChanged[I]);
   end;
+  AcceptRecords(AUnchanged);
 end;
 
 procedure TDriver.Reject(const AReply: TStrings; const AVerdict, AStage: string; const ACompileSeconds: Double);
@@ -3979,7 +4170,7 @@ begin
 end;
 
 { True when the agent refused the swap: the edit needs a restart. }
-function TDriver.Swap(const AChanged: TStrings; const ASeen, ASettled, ACompileSeconds, AInterfaceSeconds: Double): Boolean;
+function TDriver.Swap(const AChanged, AUnchanged: TStrings; const ASeen, ASettled, ACompileSeconds, AInterfaceSeconds: Double): Boolean;
 var
   Start, LoadSeconds: Double;
   I: Integer;
@@ -4000,7 +4191,7 @@ begin
   try
     for I := 0 to AChanged.Count - 1 do
     begin
-      CopyFileContents(FWorkspace.UnitsDirectory + AChanged[I], Stage + AChanged[I]);
+      CopyObjectFile(FWorkspace.UnitsDirectory + AChanged[I], Stage + AChanged[I]);
       Staged.Add(Stage + AChanged[I]);
     end;
     Reply := FLink.Load(Staged);
@@ -4027,7 +4218,7 @@ begin
     end;
     Inc(FVersion);
     Inc(FApplied);
-    Accept(AChanged, Stage);
+    Accept(AChanged, AUnchanged, Stage);
     FReporter.Say(Format('v%d swapped: %s: %s functions redirected (%s with other code, %s new), %s variables and tables kept, %s new, %s bytes; '
       + '%s ms after the save was seen (settle %s, compile %s, interface check %s, load %s of which in the program %s)',
       [FVersion, Units, TAgentLink.ReplyField(Reply, 'stat', 'redirected'), TAgentLink.ReplyField(Reply, 'stat', 'changed'),
@@ -4048,30 +4239,40 @@ end;
   the save needs a restart; False also when the sources changed during a compile (FStale). }
 function TDriver.Reload(const ASeen, ASettled: Double): Boolean;
 var
-  Changed: TStringList;
+  Changed, Unchanged, Checked: TStringList;
   CompileSeconds, InterfaceSeconds: Double;
 begin
   Result := False;
+  { a unit file an earlier save left that nothing accepted }
+  ForgetUnacceptedRecords;
   if not CompileSources(CompileSeconds) then
     Exit;
   Changed := TStringList.Create;
+  Unchanged := TStringList.Create;
+  Checked := TStringList.Create;
   try
-    if not CollectChangedObjects(Changed, CompileSeconds) then
+    if not CollectChangedObjects(Changed, Unchanged, CompileSeconds) then
       Exit(True);
-    if not LayoutsAllowSwap(Changed, CompileSeconds, InterfaceSeconds) then
+    { the checks cover the units fpc compiled again whose objects came out the same, too }
+    Checked.AddStrings(Changed);
+    Checked.AddStrings(Unchanged);
+    if not LayoutsAllowSwap(Checked, CompileSeconds, InterfaceSeconds) then
       Exit(True);
-    if not SizesAllowSwap(Changed, CompileSeconds, InterfaceSeconds) then
+    if not SizesAllowSwap(Checked, CompileSeconds, InterfaceSeconds) then
       Exit(True);
     if FStale then
       Exit;
     if Changed.Count = 0 then
     begin
+      AcceptRecords(Unchanged);
       Inc(FUnchanged);
       FReporter.Say('not swapped: the generated code is the same (compile ' + FormatMilliseconds(CompileSeconds) + ' ms)');
       Exit;
     end;
-    Result := Swap(Changed, ASeen, ASettled, CompileSeconds, InterfaceSeconds);
+    Result := Swap(Changed, Unchanged, ASeen, ASettled, CompileSeconds, InterfaceSeconds);
   finally
+    Checked.Free;
+    Unchanged.Free;
     Changed.Free;
   end;
 end;
@@ -4624,6 +4825,26 @@ begin
   Expect(not SameFileContents(Root + 'missing.txt', Root + 'also-missing.txt'), 'nor as another missing one');
 end;
 
+{ Two assembler files are the same when only their comments differ, such as the source lines
+  -al adds, and not when a directive does. }
+procedure TestSameAssembler;
+var
+  Root, Text: string;
+begin
+  Root := MakeTestDirectory('assembler-files');
+  WriteTestFile(Root + 'a.s', '# [12] Inc(Small);' + LineEnding + '_TC_$U_$$_SMALL:' + LineEnding + #9'.short'#9'1' + LineEnding);
+  WriteTestFile(Root + 'b.s', '  # [13] Inc(Small); { a comment }' + LineEnding + '_TC_$U_$$_SMALL:' + LineEnding + #9'.short'#9'1' + LineEnding);
+  Expect(SameAssembler(Root + 'a.s', Root + 'b.s'), 'another comment is the same assembler');
+  WriteTestFile(Root + 'b.s', '# [12] Inc(Small);' + LineEnding + '_TC_$U_$$_SMALL:' + LineEnding + #9'.long'#9'1' + LineEnding);
+  Expect(not SameAssembler(Root + 'a.s', Root + 'b.s'), 'another directive is not');
+  Expect(not SameAssembler(Root + 'a.s', Root + 'missing.s'), 'nor is a missing file');
+  Expect(WriteCompleteFile(Root + 'c.s', 'a' + #0 + 'b'), 'a file is written whole');
+  Expect(ReadCompleteFile(Root + 'c.s', Text), 'and read whole');
+  ExpectEqual(Text, 'a' + #0 + 'b', 'byte for byte');
+  Expect(not ReadCompleteFile(Root + 'missing.s', Text), 'a missing file is not read');
+  ExpectEqual(Text, '', 'and gives nothing');
+end;
+
 procedure TestRemoveTree;
 var
   Root: string;
@@ -4824,7 +5045,7 @@ begin
   Options := ParseArguments(['--', 'a.pas'], False, Action);
   Options.Free;
   Expect(Action = caShowUsage, 'a source after the separator is the program''s');
-  ExpectEqual(HotFPCVersion, '1.1.0', 'the version');
+  ExpectEqual(HotFPCVersion, '1.2.1', 'the version');
   Expect(Pos('usage: hotfpc [--version]', UsageText) = 1, 'the usage line starts as before');
 end;
 
@@ -5668,7 +5889,9 @@ end;
 { A unit with a record of two fields, a class that has one of them and an integer, a compiler
   type, and a variable. AFirst and ASecond name the record's fields; AType is the type id of
   the first. }
-function UnitJSON(const AFirst, ASecond: string; const AType: Integer; const AVariableType: Integer = 10): string;
+{ AWithVariable: whether the unit has its variable, Counter. }
+function UnitJSON(const AFirst, ASecond: string; const AType: Integer; const AVariableType: Integer = 10;
+  const AWithVariable: Boolean = True): string;
 begin
   Result :=
     '[{"Type":"unit","Name":"a","Units":["system"],"Interface":['
@@ -5680,9 +5903,25 @@ begin
     + '{"Type":"obj","Name":"TThing","Id":1,"SymId":7,"ObjType":"class","Ancestor":{"Unit":0,"Id":690},"Size":24,"Fields":['
     + '{"Type":"field","Name":"FCount","SymId":2,"VarType":{"Unit":0,"Id":10}},'
     + '{"Type":"field","Name":"FPoint","SymId":3,"VarType":{"Id":0}}]},'
-    + '{"Type":"rec","Name":"$vmtdef$TTHING","Id":2,"SymId":8,"Size":208,"Fields":[]},'
-    + '{"Type":"var","Name":"Counter","Id":3,"SymId":9,"VarType":{"Unit":0,"Id":' + IntToStr(AVariableType) + '}}'
-    + ']}]';
+    + '{"Type":"rec","Name":"$vmtdef$TTHING","Id":2,"SymId":8,"Size":208,"Fields":[]}';
+  if AWithVariable then
+    Result := Result + ',{"Type":"var","Name":"Counter","Id":3,"SymId":9,"VarType":{"Unit":0,"Id":'
+      + IntToStr(AVariableType) + '}}';
+  Result := Result + ']}]';
+end;
+
+{ A unit with the record TPos (fields AFirst and ASecond) and the variable P of it, or with
+  neither. }
+function PosJSON(const AFirst, ASecond: string; const AWithDeclarations: Boolean): string;
+begin
+  Result := '[{"Type":"unit","Name":"d","Units":["system"],"Interface":[';
+  if AWithDeclarations then
+    Result := Result
+      + '{"Type":"rec","Name":"TPos","Id":0,"Size":8,"Fields":['
+      + '{"Type":"field","Name":"' + AFirst + '","VarType":{"Unit":0,"Id":10}},'
+      + '{"Type":"field","Name":"' + ASecond + '","VarType":{"Unit":0,"Id":10}}]},'
+      + '{"Type":"var","Name":"P","Id":1,"VarType":{"Id":0}}';
+  Result := Result + ']}]';
 end;
 
 { A unit with a variable of a type of another unit of the program, which numbers that type
@@ -6183,6 +6422,36 @@ begin
     Reader.RegisterText(Units + 'c.ppu', UnitText('X', 'Y', 9));
     Differing := History.Differences('c.ppu');
     ExpectEqual(Differing.CommaText, '"variable Calls"', 'a variable of the implementation section that changed its type');
+    Differing.Free;
+    { a variable that a swap removed keeps its type: the program keeps it }
+    Reader.Register(Units + 'a.ppu', UnitJSON('X', 'Y', 10, 10, False));
+    Differing := History.Differences('a.ppu');
+    ExpectEqual(Differing.Count, 0, 'a variable removed');
+    Differing.Free;
+    History.Accept('a.ppu');
+    Reader.Register(Units + 'a.ppu', UnitJSON('X', 'Y', 10, 11));
+    Differing := History.Differences('a.ppu');
+    ExpectEqual(Differing.CommaText, '"variable Counter"', 'the variable a swap removed, back with another type');
+    Differing.Free;
+    Reader.Register(Units + 'a.ppu', UnitJSON('X', 'Y', 10, 10));
+    Differing := History.Differences('a.ppu');
+    ExpectEqual(Differing.Count, 0, 'and back with its type');
+    Differing.Free;
+    History.Accept('a.ppu');
+    Reader.Register(Units + 'a.ppu', UnitJSON('X', 'Y', 10, 11));
+    Differing := History.Differences('a.ppu');
+    ExpectEqual(Differing.CommaText, '"variable Counter"', 'once back, it is compared as before');
+    Differing.Free;
+    { a variable and its type that a swap removed: the type keeps its layout too }
+    Reader.Register(Live + 'd.ppu', PosJSON('X', 'Y', True));
+    Reader.Register(Units + 'd.ppu', PosJSON('X', 'Y', False));
+    Differing := History.Differences('d.ppu');
+    ExpectEqual(Differing.Count, 0, 'a variable and its type removed');
+    Differing.Free;
+    History.Accept('d.ppu');
+    Reader.Register(Units + 'd.ppu', PosJSON('Y', 'X', True));
+    Differing := History.Differences('d.ppu');
+    ExpectEqual(Differing.CommaText, '"type TPos"', 'back, with the fields of the type swapped');
     Differing.Free;
   finally
     History.Free;
@@ -6913,6 +7182,8 @@ var
 begin
   Root := MakeTestDirectory('arguments');
   Options := ParseOptions(['-O2', '-Fulib', Root + 'demo.pas'], False);
+  { as on Linux }
+  Options.KeepAssembler := False;
   Workspace := TWorkspace.Create(Options.Source, Options.TargetWindows);
   Compiler := TCompiler.Create(Options, Workspace);
   try
@@ -6940,8 +7211,47 @@ begin
   finally
     Compiler.Free;
     Workspace.Free;
+  end;
+  { as on macOS: every compile keeps the assembler of each object, linked or not }
+  Options.KeepAssembler := True;
+  Workspace := TWorkspace.Create(Options.Source, Options.TargetWindows);
+  Compiler := TCompiler.Create(Options, Workspace);
+  try
+    Arguments := Compiler.CompileArguments(True);
+    try
+      ExpectEqual(Arguments.Count, 9, 'a compile that keeps the assembler');
+      ExpectEqual(Arguments[7], '-a', 'asks for it after the user''s options');
+      ExpectEqual(Arguments[8], Options.Source, 'and still ends with the source');
+    finally
+      Arguments.Free;
+    end;
+    Arguments := Compiler.CompileArguments(False);
+    try
+      ExpectEqual(Arguments[Arguments.Count - 2], '-a', 'a compile without a link keeps it too');
+      Expect(Arguments.IndexOf('-Cn') >= 0, 'and does not link');
+    finally
+      Arguments.Free;
+    end;
+  finally
+    Compiler.Free;
+    Workspace.Free;
     Options.Free;
   end;
+end;
+
+{ fpc keeps the assembler of each object where the host is a Mac, except for a Windows
+  program: the agent reads the sizes of a Mach-O object's data there. }
+procedure TestKeepAssembler;
+var
+  Options: TOptions;
+begin
+  Options := ParseOptions(['demo.pas'], False);
+  ExpectEqual(BoolToStr(Options.KeepAssembler, True), BoolToStr(HostIsDarwin, True),
+    'a native program keeps the assembler on macOS only');
+  Options.Free;
+  Options := ParseOptions(['-Twin64', 'demo.pas'], False);
+  Expect(not Options.KeepAssembler, 'a Windows program never does');
+  Options.Free;
 end;
 
 procedure TestCompileArgumentsLinking;
@@ -6952,6 +7262,8 @@ var
   Arguments: TStringList;
 begin
   Options := ParseOptions(['demo.pas'], False);
+  { as on Linux }
+  Options.KeepAssembler := False;
   Workspace := TWorkspace.Create(Options.Source, Options.TargetWindows);
   Compiler := TCompiler.Create(Options, Workspace);
   try
@@ -7495,6 +7807,8 @@ begin
     TestAffectsUnit;
     TestAgentOptions;
     TestCompileArguments;
+    TestKeepAssembler;
+    TestSameAssembler;
     TestCompileArgumentsLinking;
     TestAgentResource;
     TestForgetUnits;

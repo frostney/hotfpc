@@ -37,6 +37,27 @@ EXPECT = {
     # pads the section of each to: the size an ELF object states shows it, and on Windows,
     # where a COFF object states none, the size in fpc's assembler output
     "initvar": (1, 1, 0), "initrace": (1, 0, 0), "typedconst": (1, 1, 0), "progvar": (2, 1, 0), "localconst": (1, 1, 0),
+    # a variable of the program that a save removes and the next brings back larger: the agent
+    # still has it at its first address, with its first size; back at that size, it swaps. In
+    # a unit, variables back with another type of the same size: the check of layouts keeps
+    # their first types
+    "readdvar": (2, 1, 0), "readdtype": (2, 1, 0),
+    # padvar: variables of the program that grow inside the padding before an aligned
+    # neighbour, in place and when a removed one comes back: a Mach-O object states no symbol
+    # sizes, and the distance to the next symbol stays 8 bytes. A new variable after one of
+    # them changes that distance, not a size: it swaps. padunit: the same in a unit, without
+    # the check of layouts, and a variable of its interface that only the program uses, whose
+    # unit's Mach-O object comes out the same
+    "padvar": (2, 3, 0), "padunit": (1, 3, 0),
+    # a variable of a unit's interface that only the program uses changes its type, not its
+    # size: the unit's object file is the same, and its unit file shows the change
+    "sharedtype": (0, 1, 0),
+    # a save that changes no code, and one after it while fpc cannot write the program's
+    # assembler, which a unit checked before doesn't need: swapped
+    "recheck": (1, 0, 0),
+    # a type change in a unit only another unit reads: a failed compile, then a swap once that
+    # unit no longer uses it, a refusal when it reads it again, and a swap once it doesn't
+    "dropunit": (2, 1, 1),
     # a save while hotfpc builds the program to start it: the program starts with it, and the
     # save after it swaps
     "startsave": (1, 0, 0),
@@ -60,6 +81,9 @@ EXPECT = {
     # restart again
     "newconst": (0, 2, 0),
 }
+# case: saves that change no code ("not swapped"); every other case expects none. recheck: a
+# comment in a unit with a variable with an initial value
+UNCHANGED = {"recheck": 1}
 # case: restarts; every other case passes --no-restart and expects none
 RESTARTS = {"restart": 1, "linkfail": 1, "crash": 2, "shortentry": 1, "shortcall": 1,
             "sighandler": 1, "sigmasked": 1, "newconst": 2}
@@ -86,6 +110,13 @@ PRINTS = {
     "startsave": ["n 1 main two 1", re.compile(r"n \d+ main three \d+")],
     "newconst": ["n 1 limit 7", "n 1 limit 8"],
     "startblock": ["n 1 main three 1"], "startcap": ["n 1 main four 1"], "startnoasm": ["n 1 main four 1"],
+    # the version that removed the variable ran
+    "readdvar": [re.compile(r"n \d+ main two")], "readdtype": ["two"],
+    # the new Flag2 is swapped in, and so is the save that removes Small
+    "padvar": [re.compile(r"n \d+ main two \d+ 2 \d+ \d+"), re.compile(r"n \d+ main three 2 \d+ \d+")],
+    "recheck": ["one 5 v two"],
+    "dropunit": [re.compile(r"two \d+"), re.compile(r"four \d+")],
+    "padunit": [re.compile(r"two \d+ 2 \d+ \d+ shared \d+")],
     "startempty": ["n 1 main two 1", re.compile(r"n \d+ main three \d+")],
 }
 # case: what tick n prints once the case's last swap is in place, so that it runs the code of
@@ -120,6 +151,21 @@ SAYS = {
     # written during the load: the commit finds it so and keeps the program's value
     "initrace": [r"  note: the initial value of U\.SPEED changed; the running value is kept",
                  r"  note: the initial value of U\.PAIR changed; the running value is kept"],
+    # Small grows in place and comes back larger: two restarts for it
+    "padvar": [r"restart needed: variable MAIN\.SMALL changed size from 2 to 4 bytes",
+               r"restart needed: variable MAIN\.SMALL changed size from 2 to 4 bytes",
+               r"restart needed: variable MAIN\.FLAG changed size from 1 to 2 bytes"],
+    "sharedtype": [r"restart needed: u\.Shared: the declaration changed its layout or type"],
+    "dropunit": [r"restart needed: u\.Shared: the declaration changed its layout or type"],
+    "padunit": [r"restart needed: variable U\.SMALL changed size from 2 to 4 bytes",
+                r"restart needed: variable U\.FLAG changed size from 1 to 2 bytes",
+                r"restart needed: variable U\.SHARED changed size from 2 to 4 bytes"],
+    "readdvar": [r"restart needed: variable MAIN\.CALLS changed size from 4 to 8 bytes",
+                 r"  note: MAIN\.CALLS is back after a save removed it; it keeps its running value"],
+    "readdtype": [r"restart needed: u\.Hits: the declaration changed its layout or type",
+                  r"restart needed: u\.Calls: the declaration changed its layout or type",
+                  r"  note: U\.HITS is back after a save removed it; it keeps its running value",
+                  r"  note: U\.CALLS is back after a save removed it; it keeps its running value"],
 }
 # case: the word before a number that counts the calls of Tick, as the tick number does. It
 # is a variable of the unit's implementation section, which every swap must leave in place,
@@ -132,6 +178,11 @@ COUNTERS = {"globals": "hidden", "hidden": "calls"}
 # across the swap calls the old Show once more, with its own values (the new Show would read
 # that frame with the new layout), and the fresh frames of the new Run after it the new Show
 HANDOFFS = {"nestedframe": ("base 42 v1", "last 42 v1", "base 42 v2")}
+# case: a variable that a save removed and a later one brought back keeps its value. Two
+# patterns of what a tick prints: the first numbers the second prints are the last numbers
+# the first printed, each one more, as the new code counts on from the value
+RESUMES = {"readdvar": (r"n \d+ main one (\d+)", r"n \d+ main three (\d+)"),
+           "readdtype": (r"one calls (\d+) hits (\d+)", r"four calls (\d+) hits (\d+)")}
 # case: the most a load may take inside the program, in ms; the agent must not wait for a
 # thread that cannot stop
 LOAD_LIMITS = {"signals": 1000}
@@ -230,7 +281,7 @@ for name in names:
     # during it, so none finds the same code ("not swapped")
     # "!!! " is the script's own complaint: an edit that does not apply, or a save the driver
     # gave no outcome for
-    ok = rc == 0 and (applied in ea if isinstance(ea, tuple) else applied == ea) and (refused in er if isinstance(er, tuple) else refused == er) and failed == ef and unchanged == 0 and restarts == RESTARTS.get(name, 0) and complaint is None
+    ok = rc == 0 and (applied in ea if isinstance(ea, tuple) else applied == ea) and (refused in er if isinstance(er, tuple) else refused == er) and failed == ef and unchanged == UNCHANGED.get(name, 0) and restarts == RESTARTS.get(name, 0) and complaint is None
     # the program's tick records: the same records count toward continuity and carry the
     # counters
     def tick_records(lines):
@@ -245,7 +296,10 @@ for name in names:
                if not any(re.match(r"tick \d+: " + (text.pattern if isinstance(text, re.Pattern) else re.escape(text)) + "$", line)
                           for line in lines)]
     ok = ok and not missing
-    unsaid = [pattern for pattern in SAYS.get(name, []) if not any(re.match(r"\[hot\] " + pattern, line) for line in lines)]
+    # a pattern listed n times must match n lines
+    says = SAYS.get(name, [])
+    unsaid = [pattern for pattern in dict.fromkeys(says)
+              if sum(1 for line in lines if re.match(r"\[hot\] " + pattern, line)) < says.count(pattern)]
     ok = ok and not unsaid
     drift = []
     for tick, text in records if name in COUNTERS else []:
@@ -253,6 +307,13 @@ for name in names:
         if not count or count.group(1) != tick:
             drift.append((tick, count and count.group(1)))
     ok = ok and not drift
+    resumed = None
+    if name in RESUMES:
+        before = [m.groups() for m in (re.match(RESUMES[name][0] + "$", text.strip()) for _, text in records) if m]
+        after = [m.groups() for m in (re.match(RESUMES[name][1] + "$", text.strip()) for _, text in records) if m]
+        if not before or not after or [int(x) for x in after[0]] != [int(x) + 1 for x in before[-1]]:
+            resumed = (before[-1] if before else None, after[0] if after else None)
+    ok = ok and resumed is None
     # the driver's records of its swaps, by their place among the lines
     swapped = [i for i, line in enumerate(lines) if re.match(r"\[hot\] v\d+ swapped: ", line)]
     # every tick after the last swap's record ran its code, but the first, which may have been
@@ -307,6 +368,7 @@ for name in names:
           + "".join("; hotfpc never said %r" % pattern for pattern in unsaid)
           + "".join("; tick %s printed %s" % (tick, "%s %s" % (COUNTERS[name], count) if count else "no %s number" % COUNTERS[name])
                     for tick, count in drift[:1])
+          + ("; counted on from %s with %s" % resumed if resumed else "")
           + "".join("; a load took %s ms in the program" % x for x in slow)
           + "".join("; after the swap tick %s printed %r" % (tick, text) if tick else "; no tick after the swap ran its code"
                     for tick, text in stale[:1])
